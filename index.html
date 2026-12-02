@@ -826,8 +826,10 @@ let currentUser=null;
 let unsub=null;
 let seq=1;
 let pendingSaves=0; // 自分の保存(setDoc)が飛行中の件数。スナップショット競合の防止に使用
+let localDirty=false; // ローカル編集が未確定(未保存 or 保存中)。サーバ上書きを防ぐ
+let saveAgain=false;  // 保存中にさらに編集が入ったら、保存完了後にもう一度保存する
 const $=s=>document.querySelector(s);
-const APP_VER='2026111505';
+const APP_VER='2026120201';
 const todayStr=()=>{const d=new Date();return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;};
 let recvSelDate=todayStr(); // 受付で選択中の提出日
 
@@ -1236,10 +1238,11 @@ window.doPrintMonth=()=>{
 function subscribe(uid){
   setSync('syncing');
   unsub=onSnapshot(doc(db,'noteiq',uid),snap=>{
-    // ローカルの保存が未確定(ack待ち)の間に、サーバ確定スナップショットで
-    // 直前のタップ(出席など)を上書きしてしまう競合を防ぐ。
-    // hasPendingWrites=false（サーバ確定）かつ自分の保存が飛行中なら、このスナップショットは古い可能性があるのでスキップ。
-    if(snap.metadata && snap.metadata.hasPendingWrites===false && pendingSaves>0){ return; }
+    // ローカルに未確定の編集がある間は、サーバ確定スナップショットで
+    // 直前のタップ(出席など)を上書きしない。（自分の保留書き込みを含むスナップショットは適用OK）
+    // localDirtyが解消（保存完了）すれば、次のスナップショットで正しく反映される。
+    const serverConfirmed = snap.metadata && snap.metadata.hasPendingWrites===false;
+    if(serverConfirmed && (localDirty || pendingSaves>0)){ return; }
     if(snap.exists()){
       const d=snap.data();
       players=Array.isArray(d.players)?d.players:[];
@@ -1266,15 +1269,32 @@ function subscribe(uid){
     renderHome();
   },err=>{console.error(err);setSync('error');toast('⚠️ 同期エラー');});
 }
+let saveInFlight=false;
 async function save(){
   if(!currentUser)return;
+  localDirty=true;            // ローカルに未確定の編集がある
+  if(saveInFlight){ saveAgain=true; return; } // 保存中ならフラグだけ立てて後でまとめて保存
+  saveInFlight=true; pendingSaves++;
   setSync('syncing');
-  pendingSaves++;
   try{
-    await setDoc(doc(db,'noteiq',currentUser.uid),{players,teamName,attendance,practices,amPractices,amAttendance,noteless,practiceCats,menuTemplates,amMenuTemplates,pracMemo,pracLinks,seq,updatedAt:new Date().toISOString()});
-    setSync('synced');
-  }catch(e){console.error(e);setSync('error');toast('⚠️ 保存に失敗しました');}
-  finally{ pendingSaves=Math.max(0,pendingSaves-1); }
+    do{
+      saveAgain=false;
+      // 送信直前の最新ローカル状態をスナップショット
+      const payload={players,teamName,attendance,practices,amPractices,amAttendance,noteless,practiceCats,menuTemplates,amMenuTemplates,pracMemo,pracLinks,seq,updatedAt:new Date().toISOString()};
+      let ok=false, lastErr=null;
+      for(let attempt=0; attempt<3 && !ok; attempt++){
+        try{ await setDoc(doc(db,'noteiq',currentUser.uid),payload); ok=true; }
+        catch(e){ lastErr=e; await new Promise(r=>setTimeout(r, 400*(attempt+1))); }
+      }
+      if(!ok){ throw lastErr||new Error('save failed'); }
+    }while(saveAgain); // 保存中に入った編集があれば続けて保存
+    localDirty=false; setSync('synced');
+  }catch(e){
+    console.error(e); setSync('error'); toast('⚠️ 保存に失敗しました。通信状況をご確認ください');
+    // localDirtyはtrueのまま＝次の編集や再接続時に再保存され、サーバ上書きもされない
+  }finally{
+    saveInFlight=false; pendingSaves=Math.max(0,pendingSaves-1);
+  }
 }
 /* 同じ日に「本文あり」と「空（提出のみ）」が両方ある場合、空の方を削除して1件にまとめる。
    受付チェックとノート取り込み/手入力が二重になったデータを掃除。戻り値=変更有無 */
