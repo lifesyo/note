@@ -1,5 +1,5 @@
 /* Note IQ Service Worker */
-const VERSION = 'noteiq-v60';
+const VERSION = 'noteiq-v61';
 const ASSETS = [
   './',
   './index.html',
@@ -26,8 +26,8 @@ self.addEventListener('fetch', e => {
   const req = e.request;
   const url = new URL(req.url);
 
-  // GET以外、または外部ドメイン（Firebase/Google/CDN等）はキャッシュせず素通し
-  if (req.method !== 'GET' || url.origin !== self.location.origin) {
+  // GET以外、外部ドメイン（Firebase/Google/CDN等）、API はキャッシュせず素通し
+  if (req.method !== 'GET' || url.origin !== self.location.origin || url.pathname.startsWith('/api/')) {
     return; // ブラウザ標準の取得に任せる
   }
 

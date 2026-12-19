@@ -820,6 +820,7 @@ let printMonthDocHtml=''; // 月の練習メニューPDF用の独立HTML（フ�
 let printMonthUrl=null; // 上記のObject URL
 let printMonthLbl=''; // PDFファイル名用の月ラベル
 let printMonthModel=null; // Canvas描画用の構造化データ
+let linkClicks={}; // { '<url>': クリック回数 } 参考資料リンクのクリック集計（API経由で取得）
 let pracMemo={}; // { 'YYYY-MM-DD': 'メモ' } その日の練習に紐づくメモ（閲覧のみ）
 let pracLinks={}; // { 'YYYY-MM-DD': [{title,url}] } その日の練習に紐づくリンク（閲覧のみ）
 let currentUser=null;
@@ -829,7 +830,7 @@ let pendingSaves=0; // 自分の保存(setDoc)が飛行中の件数。スナッ�
 let localDirty=false; // ローカル編集が未確定(未保存 or 保存中)。サーバ上書きを防ぐ
 let saveAgain=false;  // 保存中にさらに編集が入ったら、保存完了後にもう一度保存する
 const $=s=>document.querySelector(s);
-const APP_VER='2026120201';
+const APP_VER='2026121901';
 const todayStr=()=>{const d=new Date();return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;};
 let recvSelDate=todayStr(); // 受付で選択中の提出日
 
@@ -960,7 +961,7 @@ function renderViewer(){
       }
       const dlinks = pracLinks[vSelDate]||[];
       html += dlinks.map(l=>`
-        <a class="card pad" href="${esc(l.url)}" target="_blank" rel="noopener" style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;text-decoration:none;color:inherit">
+        <a class="card pad" href="${esc(l.url)}" target="_blank" rel="noopener" onclick="recordLinkClick('${jsStr(l.url)}')" style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;text-decoration:none;color:inherit">
           <div style="flex:1;min-width:0">
             <div style="font-weight:700">${esc(l.title||l.url)}</div>
             <div class="small" style="color:var(--ink-faint);word-break:break-all">${esc(l.url)}</div>
@@ -984,6 +985,22 @@ function renderViewer(){
   }
 }
 /* リンク集：全日分のメモ・リンクをまとめて一覧。検索はタイトル・URL・メモ本文に対して */
+/* JS文字列リテラル用のエスケープ（onclick属性に埋め込む用） */
+function jsStr(s){ return String(s||'').replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/"/g,'&quot;').replace(/</g,'\\x3c'); }
+/* 選手がリンクを押したらサーバーにクリックを記録（ルール変更不要・遷移は止めない） */
+window.recordLinkClick=(url)=>{
+  try{
+    const coachUid = viewerUid || (currentUser && currentUser.uid);
+    if(!coachUid || !url) return;
+    const body = JSON.stringify({ coachUid, url });
+    // keepaliveで遷移しても送信される。fetch不可の環境はsendBeaconにフォールバック
+    if(navigator.sendBeacon){
+      navigator.sendBeacon('/api/click', new Blob([body],{type:'application/json'}));
+    }else{
+      fetch('/api/click',{method:'POST',headers:{'Content-Type':'application/json'},body,keepalive:true}).catch(()=>{});
+    }
+  }catch(e){}
+};
 function renderViewerLinks(){
   const box=$('#vBody');
   const WD=['日','月','火','水','木','金','土'];
@@ -1010,7 +1027,7 @@ function renderViewerLinks(){
       </div>`;
     }
     block += links.map(l=>`
-      <a class="card pad" href="${esc(l.url)}" target="_blank" rel="noopener" style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;text-decoration:none;color:inherit">
+      <a class="card pad" href="${esc(l.url)}" target="_blank" rel="noopener" onclick="recordLinkClick('${jsStr(l.url)}')" style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;text-decoration:none;color:inherit">
         <div style="flex:1;min-width:0">
           <div style="font-weight:700">${esc(l.title||l.url)}</div>
           <div class="small" style="color:var(--ink-faint);word-break:break-all">${esc(l.url)}</div>
@@ -1574,18 +1591,33 @@ window.removePracDayLink=(i)=>{
   }
   save(); renderPracDayLinks();
 };
+/* 参考資料リンクのクリック集計をAPIから取得（ルール変更不要・Admin経由） */
+async function loadLinkClicks(){
+  if(!currentUser)return;
+  try{
+    const r=await fetch('/api/clicks?coachUid='+encodeURIComponent(currentUser.uid));
+    if(!r.ok)return;
+    const j=await r.json();
+    linkClicks=(j&&j.counts)||{};
+    renderPracDayLinks(); // 取得後に再描画して回数を反映
+  }catch(e){}
+}
 function renderPracDayLinks(){
   const box=$('#pracDayLinkList'); if(!box)return;
   const list=pracLinks[pracSelDate]||[];
   if(!list.length){ box.innerHTML=''; return; }
-  box.innerHTML=list.map((l,i)=>`
+  box.innerHTML=list.map((l,i)=>{
+    const c=linkClicks[l.url]||0;
+    return `
     <div class="card pad" style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px">
       <div style="flex:1;min-width:0">
         <div style="font-weight:700">${esc(l.title||l.url)}</div>
         <div class="small" style="color:var(--ink-faint);word-break:break-all">${esc(l.url)}</div>
+        <div class="small" style="color:var(--accent-ink);margin-top:4px">👆 クリック ${c}回</div>
       </div>
       <button class="btn danger" style="width:auto;padding:6px 12px" onclick="removePracDayLink(${i})">削除</button>
-    </div>`).join('');
+    </div>`;
+  }).join('');
 }
 window.addMenuTpl=(kind)=>{
   const el=$(kind==='am'?'#amNewMenuTpl':'#newMenuTpl'); const v=(el.value||'').trim(); if(!v)return;
@@ -1884,7 +1916,7 @@ window.switchPracView=v=>{
   $('#prac-attn').style.display = v==='attn'?'block':'none';
   $('#prac-am').style.display = v==='am'?'block':'none';
   if(v==='normal'){ renderPracHist(); }
-  else if(v==='rec'){ const pp=$('#pracDate'); if(pp&&!pp.value)pp.value=pracSelDate; renderPrac(); }
+  else if(v==='rec'){ const pp=$('#pracDate'); if(pp&&!pp.value)pp.value=pracSelDate; renderPrac(); loadLinkClicks(); }
   else if(v==='attn'){ const ap=$('#attnDate'); if(ap&&!ap.value)ap.value=attnSelDate; renderAttn(); }
   else { renderAmAll(); }
 };
