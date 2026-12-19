@@ -762,7 +762,7 @@ table.attend th.dcol{font-variant-numeric:tabular-nums}
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js';
 import { getAuth, GoogleAuthProvider, signInWithPopup, onAuthStateChanged, signOut as fbSignOut }
   from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js';
-import { getFirestore, doc, setDoc, onSnapshot }
+import { getFirestore, doc, setDoc, onSnapshot, updateDoc, increment }
   from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js';
 
 /* ============================================================
@@ -820,7 +820,7 @@ let printMonthDocHtml=''; // 月の練習メニューPDF用の独立HTML（フ�
 let printMonthUrl=null; // 上記のObject URL
 let printMonthLbl=''; // PDFファイル名用の月ラベル
 let printMonthModel=null; // Canvas描画用の構造化データ
-let linkClicks={}; // { '<url>': クリック回数 } 参考資料リンクのクリック集計（API経由で取得）
+let linkClicks={}; // { '<url>': クリック回数 } 参考資料リンクのクリック集計（Firestore購読）
 let pracMemo={}; // { 'YYYY-MM-DD': 'メモ' } その日の練習に紐づくメモ（閲覧のみ）
 let pracLinks={}; // { 'YYYY-MM-DD': [{title,url}] } その日の練習に紐づくリンク（閲覧のみ）
 let currentUser=null;
@@ -830,7 +830,7 @@ let pendingSaves=0; // 自分の保存(setDoc)が飛行中の件数。スナッ�
 let localDirty=false; // ローカル編集が未確定(未保存 or 保存中)。サーバ上書きを防ぐ
 let saveAgain=false;  // 保存中にさらに編集が入ったら、保存完了後にもう一度保存する
 const $=s=>document.querySelector(s);
-const APP_VER='2026121901';
+const APP_VER='2026121902';
 const todayStr=()=>{const d=new Date();return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;};
 let recvSelDate=todayStr(); // 受付で選択中の提出日
 
@@ -987,18 +987,21 @@ function renderViewer(){
 /* リンク集：全日分のメモ・リンクをまとめて一覧。検索はタイトル・URL・メモ本文に対して */
 /* JS文字列リテラル用のエスケープ（onclick属性に埋め込む用） */
 function jsStr(s){ return String(s||'').replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/"/g,'&quot;').replace(/</g,'\\x3c'); }
-/* 選手がリンクを押したらサーバーにクリックを記録（ルール変更不要・遷移は止めない） */
+/* URLを集計用のマップキーへ（. / : などFirestoreで使えない文字を除去） */
+function clickKey(url){
+  try{ return btoa(unescape(encodeURIComponent(String(url)))).replace(/[^A-Za-z0-9]/g,'').slice(0,120); }
+  catch(e){ return String(url).replace(/[^A-Za-z0-9]/g,'').slice(0,120); }
+}
+/* 選手がリンクを押したらFirestoreの集計専用ドキュメントに直接 +1（遷移は止めない） */
 window.recordLinkClick=(url)=>{
   try{
     const coachUid = viewerUid || (currentUser && currentUser.uid);
     if(!coachUid || !url) return;
-    const body = JSON.stringify({ coachUid, url });
-    // keepaliveで遷移しても送信される。fetch不可の環境はsendBeaconにフォールバック
-    if(navigator.sendBeacon){
-      navigator.sendBeacon('/api/click', new Blob([body],{type:'application/json'}));
-    }else{
-      fetch('/api/click',{method:'POST',headers:{'Content-Type':'application/json'},body,keepalive:true}).catch(()=>{});
-    }
+    const key=clickKey(url);
+    const ref=doc(db,'noteiq_clicks',String(coachUid));
+    const data={ counts:{[key]:increment(1)}, urls:{[key]:String(url)}, updatedAt:new Date().toISOString() };
+    // まず+1を試み、ドキュメント未作成(=update失敗)なら作成
+    updateDoc(ref,data).catch(()=>{ setDoc(ref,data,{merge:true}).catch(()=>{}); });
   }catch(e){}
 };
 function renderViewerLinks(){
@@ -1591,15 +1594,19 @@ window.removePracDayLink=(i)=>{
   }
   save(); renderPracDayLinks();
 };
-/* 参考資料リンクのクリック集計をAPIから取得（ルール変更不要・Admin経由） */
-async function loadLinkClicks(){
+/* 参考資料リンクのクリック集計をFirestoreから購読（集計専用コレクション noteiq_clicks） */
+let clicksUnsub=null;
+function loadLinkClicks(){
   if(!currentUser)return;
+  if(clicksUnsub)return; // 二重購読しない
   try{
-    const r=await fetch('/api/clicks?coachUid='+encodeURIComponent(currentUser.uid));
-    if(!r.ok)return;
-    const j=await r.json();
-    linkClicks=(j&&j.counts)||{};
-    renderPracDayLinks(); // 取得後に再描画して回数を反映
+    clicksUnsub=onSnapshot(doc(db,'noteiq_clicks',currentUser.uid),snap=>{
+      const d=snap.exists()?snap.data():null;
+      const counts={}; const rc=(d&&d.counts)||{}; const urls=(d&&d.urls)||{};
+      Object.keys(rc).forEach(k=>{ const u=urls[k]; if(u)counts[u]=rc[k]; });
+      linkClicks=counts;
+      renderPracDayLinks();
+    },err=>{ console.error(err); });
   }catch(e){}
 }
 function renderPracDayLinks(){
