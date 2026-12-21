@@ -639,6 +639,12 @@ table.attend th.dcol{font-variant-numeric:tabular-nums}
       <input type="date" id="importDate">
       <p class="hint" style="margin:6px 0 0">JSONの各エントリに "date" があればその日付で記録します。dateが無いエントリだけ、ここで選んだ日付になります（複数日まとめた合算ファイルもそのまま取り込めます）。</p>
     </div>
+    <div class="field" style="margin-bottom:10px">
+      <label>.jsonファイルから読み込む（複数選択可）</label>
+      <input type="file" id="importFile" accept=".json,application/json" multiple onchange="loadImportFiles(event)" style="width:100%">
+      <p class="hint" style="margin:6px 0 0">日付別ファイルをまとめて選べます。読み込むと下の欄に反映され、そのまま確認に進みます。各エントリのdateで日付ごとに記録します。</p>
+      <div id="importFileInfo" class="small" style="color:var(--ink-faint);margin-top:4px"></div>
+    </div>
     <div class="field">
       <textarea id="importJson" rows="5" placeholder='{"entries":[{"name":"みこ","date":"2026-12-18","body":"…","viewpoints":["認知"],"keywords":["リバウンド"],"teacher":""}]}'></textarea>
     </div>
@@ -842,7 +848,7 @@ let pendingSaves=0; // 自分の保存(setDoc)が飛行中の件数。スナッ�
 let localDirty=false; // ローカル編集が未確定(未保存 or 保存中)。サーバ上書きを防ぐ
 let saveAgain=false;  // 保存中にさらに編集が入ったら、保存完了後にもう一度保存する
 const $=s=>document.querySelector(s);
-const APP_VER='2026122102';
+const APP_VER='2026122103';
 const todayStr=()=>{const d=new Date();return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;};
 let recvSelDate=todayStr(); // 受付で選択中の提出日
 
@@ -3013,6 +3019,33 @@ window.showImportFormat=()=>{
     {name:"なちか",body:"シュートの調子が上がってきた。",viewpoints:["実行"],keywords:["シュート"],teacher:""}
   ]},null,2);
   toast('サンプルを入力しました');
+};
+/* .jsonファイル（複数可）を読み込み、entriesを結合して貼り付け欄へ→そのまま確認に進む */
+window.loadImportFiles=async(ev)=>{
+  const files=ev&&ev.target&&ev.target.files; if(!files||!files.length)return;
+  const info=$('#importFileInfo');
+  if(info)info.textContent='読み込み中…';
+  const all=[]; const errs=[]; let okFiles=0;
+  for(const f of files){
+    try{
+      const text=await f.text();
+      const data=JSON.parse(text);
+      const entries=Array.isArray(data)?data:(data&&data.entries)||[];
+      if(Array.isArray(entries)&&entries.length){ all.push(...entries); okFiles++; }
+      else errs.push(`${f.name}: entriesが空`);
+    }catch(e){ errs.push(`${f.name}: 読み取り失敗(${(e&&e.message)||''})`); }
+  }
+  if(!all.length){
+    if(info)info.innerHTML=`<span style="color:var(--err)">読み込めるデータがありませんでした。${errs.map(esc).join(' / ')}</span>`;
+    return;
+  }
+  $('#importJson').value=JSON.stringify({entries:all});
+  if(info){
+    let msg=`${okFiles}ファイル・計${all.length}件を読み込みました。`;
+    if(errs.length)msg+=`（スキップ: ${errs.map(esc).join(' / ')}）`;
+    info.innerHTML=msg;
+  }
+  parseImport(); // 同じプレビュー/重複判定/date振り分けに進む
 };
 /* 取り込みJSONのdateを 'YYYY-MM-DD' に正規化（/ . 区切りや桁省略も許容）。無効なら'' */
 function normImportDate(v){
