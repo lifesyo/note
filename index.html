@@ -824,6 +824,9 @@ function noteBodyHtml(n){
   return `<div class="txt">${esc(n.s)||'（本文なし）'}</div>`;
 }
 let players=[];
+let notesByPlayer=null; // noteiq_notes/{uid} から来た { playerId: [notes...] }（1MiB対策の分割保存）
+let notesDocLoaded=false; // 分割ノートdocを一度でも受信したか（旧データ判定用）
+let notesUnsub=null;
 let teamName='東淀中学校 女子バスケ部';
 let attendance={}; // { 'YYYY-MM-DD': { playerId: 'present'|'late' } }。旧形式（配列=全員present）も読める
 let practices={};  // { 'YYYY-MM-DD': [ {text:'...', cats:['シュート',...]} ] }
@@ -848,7 +851,7 @@ let pendingSaves=0; // 自分の保存(setDoc)が飛行中の件数。スナッ�
 let localDirty=false; // ローカル編集が未確定(未保存 or 保存中)。サーバ上書きを防ぐ
 let saveAgain=false;  // 保存中にさらに編集が入ったら、保存完了後にもう一度保存する
 const $=s=>document.querySelector(s);
-const APP_VER='2026122103';
+const APP_VER='2026122104';
 const todayStr=()=>{const d=new Date();return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;};
 let recvSelDate=todayStr(); // 受付で選択中の提出日
 
@@ -885,7 +888,7 @@ window.doLogin=()=>{
     }
   });
 };
-window.doLogout=()=>{ if(unsub)unsub(); fbSignOut(auth); };
+window.doLogout=()=>{ if(unsub)unsub(); if(notesUnsub)notesUnsub(); if(clicksUnsub){clicksUnsub();clicksUnsub=null;} fbSignOut(auth); };
 
 onAuthStateChanged(auth,user=>{
   if(viewerUid){ return; } // 選手モード中は先生ログイン処理を行わない
@@ -1305,8 +1308,31 @@ window.doPrintMonth=()=>{
 };
 
 /* ---------- firestore ---------- */
+/* 分割保存したノート本文を players[].notes にマージする（idで突き合わせ） */
+function applyNotesToPlayers(){
+  if(!notesDocLoaded || !notesByPlayer) return; // 旧データ：メインdoc内のnotesをそのまま使う
+  players.forEach(p=>{
+    const arr=notesByPlayer[p.id];
+    p.notes = Array.isArray(arr) ? arr : [];
+  });
+}
 function subscribe(uid){
   setSync('syncing');
+  // 分割ノート（noteiq_notes/{uid}）の購読：本文はこちらで持つ（1MiB対策）
+  notesUnsub=onSnapshot(doc(db,'noteiq_notes',uid),nsnap=>{
+    const nserverConfirmed = nsnap.metadata && nsnap.metadata.hasPendingWrites===false;
+    if(nserverConfirmed && (localDirty || pendingSaves>0)) return;
+    if(nsnap.exists() && nsnap.data() && nsnap.data().byPlayer){
+      // 分割ノートが存在する＝新方式。本文はこちらを採用
+      notesByPlayer = nsnap.data().byPlayer;
+      notesDocLoaded = true;
+      applyNotesToPlayers();
+      renderHome();
+    }else{
+      // 分割ノートがまだ無い＝旧データ。メインdoc内のnotesを維持（次回saveで自動移行される）
+      notesByPlayer = null; notesDocLoaded = false;
+    }
+  },err=>{ console.error('[notes] ', err); });
   unsub=onSnapshot(doc(db,'noteiq',uid),snap=>{
     // ローカルに未確定の編集がある間は、サーバ確定スナップショットで
     // 直前のタップ(出席など)を上書きしない。（自分の保留書き込みを含むスナップショットは適用OK）
@@ -1316,6 +1342,7 @@ function subscribe(uid){
     if(snap.exists()){
       const d=snap.data();
       players=Array.isArray(d.players)?d.players:[];
+      applyNotesToPlayers(); // 分割ノート（受信済みなら）本文をマージ／旧データはそのまま
       if(d.teamName)teamName=d.teamName;
       if(d.attendance&&typeof d.attendance==='object')attendance=d.attendance;
       if(d.practices&&typeof d.practices==='object')practices=d.practices;
@@ -1349,11 +1376,22 @@ async function save(){
   try{
     do{
       saveAgain=false;
-      // 送信直前の最新ローカル状態をスナップショット
-      const payload={players,teamName,attendance,practices,amPractices,amAttendance,noteless,practiceCats,menuTemplates,amMenuTemplates,pracMemo,pracLinks,seq,updatedAt:new Date().toISOString()};
+      // ノート本文は別ドキュメント（noteiq_notes）に分割保存し、メインは本文を抜いて1MiB上限を回避
+      const byPlayer={};
+      const playersLite=players.map(p=>{
+        byPlayer[p.id]=Array.isArray(p.notes)?p.notes:[];
+        return {...p, notes:[]}; // メインには空のnotesだけ残す（旧コード互換のため欄は維持）
+      });
+      const payload={players:playersLite,teamName,attendance,practices,amPractices,amAttendance,noteless,practiceCats,menuTemplates,amMenuTemplates,pracMemo,pracLinks,seq,updatedAt:new Date().toISOString()};
+      const notesPayload={ byPlayer, updatedAt:new Date().toISOString() };
       let ok=false, lastErr=null;
       for(let attempt=0; attempt<3 && !ok; attempt++){
-        try{ await setDoc(doc(db,'noteiq',currentUser.uid),payload); ok=true; }
+        try{
+          // 先にノート本文を保存（分割先）→ 次にメイン。両方成功で確定
+          await setDoc(doc(db,'noteiq_notes',currentUser.uid),notesPayload);
+          await setDoc(doc(db,'noteiq',currentUser.uid),payload);
+          ok=true;
+        }
         catch(e){ lastErr=e; await new Promise(r=>setTimeout(r, 400*(attempt+1))); }
       }
       if(!ok){ throw lastErr||new Error('save failed'); }

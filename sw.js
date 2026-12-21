@@ -1,5 +1,5 @@
 /* Note IQ Service Worker */
-const VERSION = 'noteiq-v65';
+const VERSION = 'noteiq-v66';
 const ASSETS = [
   './',
   './index.html',
