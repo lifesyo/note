@@ -649,6 +649,17 @@ table.attend th.dcol{font-variant-numeric:tabular-nums}
     <div id="importPreview" style="margin-top:12px"></div>
   </div>
 
+  <h2 class="section">アカウント・保存の状態</h2>
+  <div class="card pad">
+    <div class="small" style="color:var(--ink-faint)">ログイン中のアカウント</div>
+    <div id="acctInfo" style="font-weight:700;word-break:break-all">—</div>
+    <div class="small" style="color:var(--ink-faint);margin-top:8px">ログインUID</div>
+    <div id="acctUid" class="small" style="word-break:break-all">—</div>
+    <div id="saveDiag"></div>
+    <button class="btn soft" onclick="reauth()" style="width:100%;margin-top:12px">🔄 ログインし直す（保存エラー時）</button>
+    <p class="hint" style="text-align:left;margin:8px 0 0">「保存に失敗」が続くときは、ここでログインし直すと直ることがあります（セッション切れの場合）。</p>
+  </div>
+
   <h2 class="section">　</h2>
   <button class="btn danger" onclick="doLogout()">ログアウト</button>
   <p class="hint" style="text-align:center;margin-top:18px;opacity:.6">Note IQ <span id="appVer"></span></p>
@@ -821,6 +832,7 @@ let printMonthUrl=null; // 上記のObject URL
 let printMonthLbl=''; // PDFファイル名用の月ラベル
 let printMonthModel=null; // Canvas描画用の構造化データ
 let linkClicks={}; // { '<url>': クリック回数 } 参考資料リンクのクリック集計（Firestore購読）
+let lastSaveError=null; // 直近の保存エラー {code,message,at}（診断表示用）
 let pracMemo={}; // { 'YYYY-MM-DD': 'メモ' } その日の練習に紐づくメモ（閲覧のみ）
 let pracLinks={}; // { 'YYYY-MM-DD': [{title,url}] } その日の練習に紐づくリンク（閲覧のみ）
 let currentUser=null;
@@ -830,7 +842,7 @@ let pendingSaves=0; // 自分の保存(setDoc)が飛行中の件数。スナッ�
 let localDirty=false; // ローカル編集が未確定(未保存 or 保存中)。サーバ上書きを防ぐ
 let saveAgain=false;  // 保存中にさらに編集が入ったら、保存完了後にもう一度保存する
 const $=s=>document.querySelector(s);
-const APP_VER='2026122101';
+const APP_VER='2026122102';
 const todayStr=()=>{const d=new Date();return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;};
 let recvSelDate=todayStr(); // 受付で選択中の提出日
 
@@ -1067,8 +1079,40 @@ function renderUser(){
   $('#teamName').value=teamName;
   const vEl=$('#appVer'); if(vEl) vEl.textContent='v'+APP_VER;
   const impD=$('#importDate'); if(impD&&!impD.value) impD.value=todayStr();
+  const ai=$('#acctInfo'); if(ai) ai.textContent=(u.email||u.displayName||'—');
+  const au=$('#acctUid'); if(au) au.textContent=(auth.currentUser?auth.currentUser.uid:(u.uid||'—'));
+  renderSaveDiag();
   renderViewerQr();
 }
+/* 保存エラーの診断表示（設定画面） */
+function renderSaveDiag(){
+  const box=$('#saveDiag'); if(!box)return;
+  if(!lastSaveError){ box.innerHTML=''; return; }
+  const e=lastSaveError;
+  let hint='';
+  if(e.code==='permission-denied'||e.code==='unauthenticated'){
+    hint='ログインが切れているか、ログイン中のアカウントがデータの持ち主と違う可能性があります。下のボタンでログインし直してください。';
+  }else if(e.code==='unavailable'){
+    hint='通信が不安定です。電波やWi-Fiをご確認ください。';
+  }else{
+    hint='原因不明のエラーです。しばらく待って再度お試しください。';
+  }
+  box.innerHTML=`<div class="card pad" style="margin-top:10px;border-left:4px solid var(--err)">
+    <div style="font-weight:700;color:var(--err)">直近の保存エラー</div>
+    <div class="small" style="margin-top:4px">コード：<b>${esc(e.code||'(なし)')}</b></div>
+    <div class="small" style="word-break:break-all">内容：${esc(e.message||'')}</div>
+    <div class="small" style="color:var(--ink-faint)">発生時刻：${esc(e.at||'')}</div>
+    <div class="small" style="margin-top:6px">${hint}</div>
+  </div>`;
+}
+/* ログインし直す（セッション切れ時の復旧） */
+window.reauth=()=>{
+  signInWithPopup(auth,provider).then(()=>{
+    lastSaveError=null; renderSaveDiag();
+    toast('ログインし直しました');
+    if(localDirty){ save(); } // 未保存分があれば保存を再試行
+  }).catch(e=>{ console.error(e); toast('ログインに失敗しました：'+(e&&e.code||'')); });
+};
 /* 選手用ページのQRとURLを描画 */
 function viewerPageUrl(){
   return location.origin + location.pathname + '?view=' + (currentUser?currentUser.uid:'');
@@ -1310,7 +1354,26 @@ async function save(){
     }while(saveAgain); // 保存中に入った編集があれば続けて保存
     localDirty=false; setSync('synced');
   }catch(e){
-    console.error(e); setSync('error'); toast('⚠️ 保存に失敗しました。通信状況をご確認ください');
+    console.error('[save] failed:', e && e.code, e && e.message, e);
+    setSync('error');
+    const code=(e&&e.code)||'';
+    lastSaveError={ code, message:(e&&e.message)||String(e), at:new Date().toLocaleString('ja-JP') };
+    renderSaveDiag(); // 設定画面に詳細を出す
+    if(code==='permission-denied' || code==='unauthenticated'){
+      // 認証切れ/権限なしの可能性 → 実際のログイン状態を確認
+      const liveUser = auth.currentUser;
+      if(!liveUser){
+        toast('⚠️ ログインが切れています。再ログインしてください');
+      }else if(liveUser.uid !== (currentUser&&currentUser.uid)){
+        toast('⚠️ ログイン中のアカウントとデータが一致しません');
+      }else{
+        toast('⚠️ 保存の権限がありません（permission-denied）');
+      }
+    }else if(code==='unavailable'){
+      toast('⚠️ 通信が不安定です。接続をご確認ください');
+    }else{
+      toast('⚠️ 保存に失敗しました（'+(code||'不明なエラー')+'）');
+    }
     // localDirtyはtrueのまま＝次の編集や再接続時に再保存され、サーバ上書きもされない
   }finally{
     saveInFlight=false; pendingSaves=Math.max(0,pendingSaves-1);
